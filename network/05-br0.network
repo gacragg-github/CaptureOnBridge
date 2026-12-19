@@ -1,0 +1,16 @@
+[Match]
+Name=br0
+
+[Network]
+Address=192.168.0.196/24
+DHCP=ipv4
+LinkLocalAddressing=ipv6
+IPv6AcceptRA=no
+ConfigureWithoutCarrier=yes
+IgnoreCarrierLoss=yes
+
+[DHCPv4]
+RouteMetric=200
+
+[Link]
+RequiredForOnline=no

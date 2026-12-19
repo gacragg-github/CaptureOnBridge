@@ -1,0 +1,12 @@
+[NetDev]
+Name=br0
+Kind=bridge
+
+[Bridge]
+STP=false
+ForwardDelaySec=0
+MulticastSnooping=false
+VLANFiltering=false
+# 0xfff8: forward 01:80:c2:00:00:03-0f (802.1X, LLDP, ...). Bits 0-2 are kernel-restricted.
+GroupForwardMask=65528
+

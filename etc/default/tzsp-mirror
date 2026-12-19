@@ -1,0 +1,7 @@
+# Settings for tzsp-mirror.service (systemd EnvironmentFile: no trailing comments on value lines)
+# IP of the PC running Wireshark (placeholder - set your own)
+TZSP_COLLECTOR=192.0.2.10
+# Interfaces to capture: the bridge ports (reports the ingress port per frame)
+TZSP_IFACES="lan1 lan2"
+# Interface the TZSP stream leaves on (not the bridge, or it loops onto the tapped link)
+TZSP_VIA=wan1

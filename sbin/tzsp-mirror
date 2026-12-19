@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Mirror frames to a TZSP collector (UDP 37008).
+
+Typical use: capture on the bridge ports (lan1 lan2) to mirror everything the
+bridge forwards, tagged with the port each frame arrived on.
+- One AF_PACKET socket (single kernel queue, arrival order kept)
+- Kernel BPF filter: only non-outgoing frames on the listed interfaces
+- Promiscuous membership on each listed interface (needed if you capture on
+  br0 itself; removed automatically when the socket closes)
+- PACKET_ORIGDEV is set, but note it does NOT reveal the ingress port for
+  frames captured on br0 (they always report br0) - capture on the ports
+- TZSP tags per frame:
+    40 packet id (sequence; gaps at the receiver = transport loss)
+    80 device name, 81 capture location (ingress port), 82 kernel rx timestamp
+- Skips frames that are already TZSP (loop protection)
+"""
+import argparse, collections, ctypes, select, socket, struct, sys, time
+
+ETH_P_ALL             = 0x0003
+PACKET_OUTGOING       = 4
+SO_BINDTODEVICE       = 25
+SO_ATTACH_FILTER      = 26
+SO_TIMESTAMPNS        = 35          # also SCM_TIMESTAMPNS
+SOL_PACKET            = 263
+PACKET_ADD_MEMBERSHIP = 1
+PACKET_MR_PROMISC     = 1
+PACKET_STATISTICS     = 6
+PACKET_ORIGDEV        = 9
+
+TAG_END              = 0x01
+TAG_PACKET_ID        = 40
+TAG_DEVICE_NAME      = 80
+TAG_CAPTURE_LOCATION = 81
+TAG_TIME_STAMP       = 82
+
+ap = argparse.ArgumentParser()
+ap.add_argument("collector", help="IP of the Wireshark/TZSP receiver")
+ap.add_argument("ifaces", nargs="+", help="interfaces to mirror (e.g. br0)")
+ap.add_argument("--port", type=int, default=37008)
+ap.add_argument("--via", help="egress interface for the TZSP stream (e.g. wan1)")
+ap.add_argument("--stats", type=int, default=3600, help="seconds between stats lines (0=off)")
+ap.add_argument("--name", default=socket.gethostname(), help="TZSP device name tag")
+ap.add_argument("--no-tags", action="store_true", help="plain TZSP header, no option tags")
+a = ap.parse_args()
+
+
+def opt(tag, val):
+    return bytes([tag, len(val)]) + val
+
+
+def is_tzsp(f):
+    """True if frame is IPv4/UDP to the TZSP port (skips up to 2 VLAN tags)."""
+    off, et = 12, int.from_bytes(f[12:14], "big")
+    for _ in range(2):
+        if et in (0x8100, 0x88a8) and len(f) >= off + 6:
+            off += 4
+            et = int.from_bytes(f[off:off + 2], "big")
+    ip = off + 2
+    if et != 0x0800 or len(f) < ip + 20 or f[ip + 9] != 17:
+        return False
+    if int.from_bytes(f[ip + 6:ip + 8], "big") & 0x1fff:   # non-first fragment
+        return False
+    u = ip + (f[ip] & 0x0f) * 4
+    return len(f) >= u + 4 and int.from_bytes(f[u + 2:u + 4], "big") == a.port
+
+
+def attach_filter(sock, ifindexes):
+    """cBPF: reject outgoing; accept only if ifindex is in the list."""
+    AD = 0xfffff000                     # SKF_AD_OFF (-0x1000)
+    LD_ABS, JEQ, RET = 0x20, 0x15, 0x06
+    n = len(ifindexes)
+    prog = [(LD_ABS, 0, 0, AD + 4),             # A = pkttype
+            (JEQ, n + 1, 0, PACKET_OUTGOING),   # outgoing -> reject
+            (LD_ABS, 0, 0, AD + 8)]             # A = ifindex
+    for k, ix in enumerate(ifindexes):
+        prog.append((JEQ, n - k, 0, ix))        # match -> accept
+    prog += [(RET, 0, 0, 0),                    # reject
+             (RET, 0, 0, 0x40000)]              # accept whole frame
+    buf = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *i) for i in prog))
+    fprog = struct.pack("HL", len(prog), ctypes.addressof(buf))
+    sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, fprog)
+    return buf                                  # keep alive while socket exists
+
+
+# --- output socket (TZSP over UDP) ---
+out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+out.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+if a.via:
+    out.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, a.via.encode())
+dst = (a.collector, a.port)
+
+# --- capture socket ---
+idx = {socket.if_nametoindex(i): i for i in a.ifaces}
+cap = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+_keep = attach_filter(cap, list(idx))
+cap.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 << 20)
+cap.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
+cap.setsockopt(SOL_PACKET, PACKET_ORIGDEV, 1)
+if len(idx) == 1:
+    cap.bind((a.ifaces[0], 0))                  # single interface: bind directly
+# else: an unbound ETH_P_ALL socket sees all interfaces; the BPF filter narrows it
+for ix in idx:
+    cap.setsockopt(SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+                   struct.pack("iHH8s", ix, PACKET_MR_PROMISC, 0, b""))
+cap.setblocking(False)
+while True:                                     # flush anything queued before the filter
+    try:
+        cap.recv(65535)
+    except BlockingIOError:
+        break
+cap.getsockopt(SOL_PACKET, PACKET_STATISTICS, 8)  # reset counters
+
+print(f"mirroring {' '.join(a.ifaces)} -> {a.collector}:{a.port}"
+      + (f" via {a.via}" if a.via else "")
+      + f", rcvbuf={cap.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)}"
+      + (", tags off" if a.no_tags else f", tags on (name={a.name})"), flush=True)
+
+# Static part of the TZSP header per ingress port (version 1, received, Ethernet)
+BASE = struct.pack(">BBH", 1, 0, 1)
+NAME = opt(TAG_DEVICE_NAME, a.name.encode()[:255])
+prefix_cache = {}
+
+
+def prefix(loc):
+    p = prefix_cache.get(loc)
+    if p is None:
+        p = BASE + NAME + opt(TAG_CAPTURE_LOCATION, loc.encode()[:255])
+        prefix_cache[loc] = p
+    return p
+
+
+# --- main loop ---
+poll = select.poll()
+poll.register(cap.fileno(), select.POLLIN)
+CMSG_LEN = socket.CMSG_SPACE(16)
+sent = collections.Counter()
+errs, pkt_id, last = 0, 0, time.monotonic()
+while True:
+    if poll.poll(1000):
+        while True:
+            try:
+                frame, anc, _flags, addr = cap.recvmsg(65535, CMSG_LEN)
+            except BlockingIOError:
+                break
+            if addr[2] == PACKET_OUTGOING or is_tzsp(frame):
+                continue
+            loc = addr[0]                       # ingress port thanks to PACKET_ORIGDEV
+            if a.no_tags:
+                hdr = BASE + b"\x01"
+            else:
+                sec = nsec = None
+                for lvl, typ, data in anc:
+                    if lvl == socket.SOL_SOCKET and typ == SO_TIMESTAMPNS:
+                        sec, nsec = struct.unpack("qq", data[:16])
+                if sec is None:
+                    t = time.time_ns()
+                    sec, nsec = divmod(t, 1_000_000_000)
+                pkt_id = (pkt_id + 1) & 0xffffffff
+                hdr = (prefix(loc)
+                       + opt(TAG_PACKET_ID, struct.pack(">I", pkt_id))
+                       + opt(TAG_TIME_STAMP, struct.pack(">II", sec & 0xffffffff, nsec))
+                       + bytes([TAG_END]))
+            try:
+                out.sendto(hdr + frame, dst)
+                sent[loc] += 1
+            except OSError as e:
+                errs += 1
+                if errs <= 5 or errs % 1000 == 0:
+                    print(f"send error ({errs}): {e}", file=sys.stderr, flush=True)
+    now = time.monotonic()
+    if a.stats and now - last >= a.stats:
+        pk, dr = struct.unpack("II", cap.getsockopt(SOL_PACKET, PACKET_STATISTICS, 8))
+        per = ", ".join(f"{k}={v}" for k, v in sorted(sent.items())) or "none"
+        print(f"{per}, kernel_rx={pk}, kernel_drops={dr}, send_errors={errs}, "
+              f"last_packet_id={pkt_id}", flush=True)
+        sent.clear()
+        last = now

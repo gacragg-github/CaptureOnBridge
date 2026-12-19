@@ -1,0 +1,12 @@
+[Match]
+Name=lan1 lan2
+
+[Network]
+Bridge=br0
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+EmitLLDP=no
+
+[Link]
+RequiredForOnline=no
+

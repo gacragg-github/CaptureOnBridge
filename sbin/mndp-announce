@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Minimal MNDP (MikroTik Neighbor Discovery) announcer, IPv4 + IPv6."""
+import fcntl, os, socket, struct, sys, time
+
+IFACES   = sys.argv[1:] or ["wan1", "lan1", "lan2"]
+INTERVAL = 30
+PORT     = 5678
+SO_BINDTODEVICE = 25
+SIOCGIFADDR     = 0x8915
+
+def tlv(t, v):
+    if isinstance(v, str):
+        v = v.encode()
+    return struct.pack(">HH", t, len(v)) + v
+
+def rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip().strip("\0")
+    except OSError:
+        return default
+
+def ipv4(ifn):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        return fcntl.ioctl(s.fileno(), SIOCGIFADDR,
+                           struct.pack("256s", ifn.encode()[:15]))[20:24]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+def ipv6(ifn):
+    """Best IPv6 for ifn: global non-temporary > global > link-local."""
+    best, rank_best = None, 99
+    for line in rd("/proc/net/if_inet6").splitlines():
+        addr, _idx, _plen, scope, flags, name = line.split()
+        if name != ifn:
+            continue
+        scope, flags = int(scope, 16), int(flags, 16)
+        if flags & 0x60:                      # tentative / deprecated
+            continue
+        if scope == 0x00:                     # global
+            rank = 1 if flags & 0x01 else 0   # temporary (privacy) ranks lower
+        elif scope == 0x20:                   # link-local
+            rank = 2
+        else:
+            continue
+        if rank < rank_best:
+            best, rank_best = bytes.fromhex(addr), rank
+    return best
+
+def os_version():
+    for line in rd("/etc/os-release").splitlines():
+        if line.startswith("PRETTY_NAME="):
+            return line.split("=", 1)[1].strip('"')
+    return "Linux"
+
+def packet(ifn, seq):
+    mac = bytes.fromhex(rd(f"/sys/class/net/{ifn}/address").replace(":", ""))
+    up  = int(float(rd("/proc/uptime", "0").split()[0]))
+    body  = tlv(0x0001, mac)                                     # MAC-Address
+    body += tlv(0x0005, socket.gethostname())                    # Identity
+    body += tlv(0x0007, f"{os_version()} {os.uname().release}")  # Version
+    body += tlv(0x0008, "Linux")                                 # Platform
+    body += tlv(0x000a, struct.pack("<I", up & 0xffffffff))      # Uptime (LE!)
+    body += tlv(0x000c, rd("/proc/device-tree/model", "unknown"))  # Board
+    body += tlv(0x0010, ifn)                                     # Interface name
+    ip = ipv4(ifn)
+    if ip:
+        body += tlv(0x0011, ip)                                  # IPv4-Address
+    ip6 = ipv6(ifn)
+    if ip6:
+        body += tlv(0x000f, ip6)                                 # IPv6-Address
+    return struct.pack(">BBH", 0, 0, seq & 0xffff) + body
+
+def send4(ifn, pkt):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, ifn.encode())
+        s.bind(("", PORT))
+        s.sendto(pkt, ("255.255.255.255", PORT))
+    finally:
+        s.close()
+
+def send6(ifn, pkt):
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    try:
+        idx = socket.if_nametoindex(ifn)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, ifn.encode())
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, idx)
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 1)
+        s.bind(("::", PORT))
+        s.sendto(pkt, ("ff02::1", PORT, 0, idx))
+    finally:
+        s.close()
+
+seq = 0
+while True:
+    for ifn in IFACES:
+        if rd(f"/sys/class/net/{ifn}/operstate") != "up":
+            continue
+        pkt = packet(ifn, seq)
+        senders = [("v4", send4)]
+        if ipv6(ifn):                       # need an IPv6 address to send from
+            senders.append(("v6", send6))
+        for name, fn in senders:
+            try:
+                fn(ifn, pkt)
+            except OSError as e:
+                print(f"{ifn} {name}: {e}", file=sys.stderr, flush=True)
+    seq += 1
+    time.sleep(INTERVAL)
+    

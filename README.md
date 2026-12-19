@@ -1,0 +1,153 @@
+# CaptureOnBridge
+
+Turn a small two-port Linux box into a **transparent inline tap**: a bridge
+between two ports that passes all traffic (including STP, LLDP, CDP, 802.1X),
+and mirrors every forwarded frame to a Wireshark PC as **TZSP** over UDP.
+
+Built and tested on a **FriendlyElec NanoPi R5S** (RK3568, 1x 1G + 2x 2.5G
+RTL8125B) running **Armbian 26.11 Debian 13 "trixie", kernel 6.18**
+(systemd-networkd via netplan). Anything with two bridgeable ports and a third
+port for management/mirror output should work.
+
+```
+  host A ──── lan1 ┐            ┌ lan2 ──── host B         (tapped link)
+                   └── br0 ─────┘
+                        │  (optional mgmt IPs on br0)
+                   tzsp-mirror ── wan1 ──► Wireshark PC (UDP 37008)
+```
+
+Also included: a MikroTik **MNDP announcer** (so the box shows up in Winbox
+neighbors with its IPv4/IPv6 addresses) and an **lldpd** config limited to the
+management port.
+
+## Contents
+
+| Path | Installs to | Purpose |
+|---|---|---|
+| `network/05-br0.netdev` | `/etc/systemd/network/` | Bridge: STP off, forward delay 0, multicast snooping off, `GroupForwardMask=0xfff8` |
+| `network/05-br0-ports.network` | `/etc/systemd/network/` | Enslave `lan1`/`lan2`, no addresses, no LLDP emit |
+| `network/05-br0.network` | `/etc/systemd/network/` | Mgmt addressing on `br0`: static + DHCPv4 (metric 200) + IPv6 link-local only |
+| `sbin/tzsp-mirror` | `/usr/local/sbin/` | TZSP mirror (Python 3, stdlib only) |
+| `systemd/tzsp-mirror.service` | `/etc/systemd/system/` | Runs the mirror; disables GRO/TSO/VLAN offload on the ports while running |
+| `etc/default/tzsp-mirror` | `/etc/default/` | Collector IP, capture interfaces, egress interface |
+| `etc/sysctl.d/90-tzsp-mirror.conf` | `/etc/sysctl.d/` | `net.core.rmem_max` so the 32 MB capture buffer is honoured |
+| `sbin/mndp-announce` | `/usr/local/sbin/` | MNDP announcer (IPv4 broadcast + IPv6 `ff02::1`) |
+| `systemd/mndp-announce.service` | `/etc/systemd/system/` | Runs the announcer on `wan1 br0` |
+| `etc/default/lldpd`, `etc/lldpd.d/local.conf` | `/etc/default/`, `/etc/lldpd.d/` | LLDP + CDP, only on `wan1` |
+
+Both services run as a `DynamicUser` with only `CAP_NET_RAW`.
+
+## Install
+
+```sh
+sudo apt install ethtool lldpd python3
+
+# bridge
+sudo install -m 644 network/05-br0* /etc/systemd/network/
+# Armbian's netplan file matches "lan*" with DHCP, which would win over the
+# bridge config: remove the "all-lan-interfaces" block from
+# /etc/netplan/10-dhcp-all-interfaces.yaml, then:
+sudo netplan generate
+sudo systemctl restart systemd-networkd     # bridge settings apply at creation
+
+# mirror
+sudo install -m 755 sbin/tzsp-mirror sbin/mndp-announce /usr/local/sbin/
+sudo install -m 644 systemd/*.service /etc/systemd/system/
+sudo install -m 644 etc/default/tzsp-mirror etc/default/lldpd /etc/default/
+sudo install -m 644 etc/sysctl.d/90-tzsp-mirror.conf /etc/sysctl.d/
+sudo install -m 644 etc/lldpd.d/local.conf /etc/lldpd.d/
+sudoedit /etc/default/tzsp-mirror           # set TZSP_COLLECTOR
+sudo sysctl --system
+sudo systemctl daemon-reload
+sudo systemctl enable --now mndp-announce
+sudo systemctl restart lldpd
+sudo systemctl start tzsp-mirror            # or enable --now to run at boot
+```
+
+Adjust `05-br0.network` (static address) and interface names to your box.
+
+Verify:
+
+```sh
+bridge link                                                     # lan1/lan2 master br0
+cat /sys/class/net/br0/bridge/{stp_state,group_fwd_mask,multicast_snooping}   # 0 0xfff8 0
+journalctl -u tzsp-mirror -f
+```
+
+## tzsp-mirror
+
+- **One** `AF_PACKET` socket for all capture interfaces, narrowed by a kernel
+  BPF filter (non-outgoing frames on the listed ifindexes only). A single kernel
+  queue keeps arrival order; one socket per port reorders data vs. ACKs and
+  makes Wireshark's TCP analysis report spurious retransmissions.
+- Capture on the **bridge ports** (`lan1 lan2`): each forwarded frame is seen
+  once, on its ingress port. (Capturing on `br0` in promiscuous mode also sees
+  forwarded frames, but every frame then reports `br0` — `PACKET_ORIGDEV` does
+  not cross the bridge.)
+- Frames that are already TZSP are skipped (loop protection). Send the stream
+  out a non-bridge port (`--via wan1`), never across the tapped link.
+- Full frames are mirrored; a 1514-byte frame plus headers exceeds a 1500 MTU,
+  so each mirrored full-size frame leaves as **two IP fragments**.
+
+### TZSP tags added to every frame
+
+| Tag | Wireshark field | Content |
+|---|---|---|
+| 40 | `tzsp.packet_id` | Sequence number — **gaps at the receiver = frames lost in transport** |
+| 80 | `tzsp.device_name` | Hostname (`--name`) |
+| 81 | `tzsp.capture_location` | Ingress port (`lan1` / `lan2`) |
+| 82 | `tzsp.time_stamp` | Kernel receive timestamp (seconds + nanoseconds) |
+
+Tags 80–84 need a recent Wireshark (tested with 4.6). `--no-tags` sends the
+plain 5-byte TZSP header. Useful display filters: `tzsp.capture_location == "lan2"`,
+`tzsp && tcp.port == 5201`; add `tzsp.packet_id` / `tzsp.time_stamp` as columns.
+
+### Stats
+
+With `--stats N` the mirror logs every N seconds:
+
+```
+lan1=492, lan2=5789, kernel_rx=6281, kernel_drops=0, send_errors=0, last_packet_id=7132
+```
+
+`kernel_drops` > 0 means the capture buffer overflowed on the box;
+`send_errors` > 0 means sending out the egress interface failed.
+
+## Receiving in Wireshark
+
+**Capture with Npcap on the network adapter**, not with the `udpdump` extcap:
+
+```
+dumpcap -i <adapter> -B 512 -f "udp port 37008 or (ip[6:2] & 0x1fff != 0)" -w mirror.pcapng
+```
+
+The second half of the filter keeps non-first IP fragments (they carry no UDP
+header). Wireshark reassembles the fragments and decodes TZSP on 37008
+automatically.
+
+In a side-by-side test on Windows (wired 1G, ~40 Mbit/s mirrored iperf3):
+
+| Receiver | Missing packet IDs | Out of order |
+|---|---|---|
+| Npcap / dumpcap `-B 512` | **0** | **0** |
+| `udpdump` extcap | ~26 % | 355 |
+
+`udpdump` receives through a normal Windows UDP socket (OS reassembly, small
+default socket buffer), which drops and reorders under iperf-style line-rate
+bursts. It is fine for light traffic.
+
+## Performance (NanoPi R5S)
+
+- Bridge only, 1G TCP iperf3: ~936 Mbit/s, ~21 % total CPU (about half of one
+  core in softirq), no user time.
+- Mirroring is per-packet in Python: fine for low/moderate rates; at 1G line
+  rate the mirror stream alone would exceed the 1G egress port.
+- The RTL8125B ports get a random MAC on every boot (`r8169: can't read MAC
+  address`); `br0` keeps a stable MAC derived from the machine ID.
+
+## mndp-announce
+
+Sends MikroTik Neighbor Discovery Protocol announcements every 30 s on the
+given interfaces (identity, version, platform, board, uptime, interface name,
+IPv4 and IPv6 address), over IPv4 broadcast and IPv6 `ff02::1`. Only announce
+on management interfaces, not on the bridge ports.

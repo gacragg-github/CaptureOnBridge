@@ -1,0 +1,15 @@
+[Unit]
+Description=MNDP (MikroTik neighbor discovery) announcer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/mndp-announce wan1 br0
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
