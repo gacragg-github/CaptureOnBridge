@@ -9,6 +9,12 @@ RTL8125B) running **Armbian 26.11 Debian 13 "trixie", kernel 6.18**
 (systemd-networkd via netplan). Anything with two bridgeable ports and a third
 port for management/mirror output should work.
 
+Hardware and OS links:
+
+- [NanoPi R5S product page (FriendlyElec)](https://www.friendlyelec.com/index.php?route=product/product&product_id=287)
+- [NanoPi R5S wiki (FriendlyElec)](https://wiki.friendlyelec.com/wiki/index.php/NanoPi_R5S)
+- [Armbian for NanoPi R5S](https://armbian.com/boards/nanopi-r5s)
+
 ```
   host A ──── lan1 ┐            ┌ lan2 ──── host B         (tapped link)
                    └── br0 ─────┘
