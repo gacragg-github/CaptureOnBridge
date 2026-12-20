@@ -1,0 +1,14 @@
+# Drop-in: remove IPv4 from br0 (static address and DHCP), keep IPv6 link-local.
+# Use when the management port (wan1) is available and the bridge should not
+# have an IPv4 address on the tapped network.
+#
+# Enable:   sudo mv /etc/systemd/network/05-br0.network.d/10-no-ipv4.conf{.disabled,}
+# Disable:  sudo mv /etc/systemd/network/05-br0.network.d/10-no-ipv4.conf{,.disabled}
+# Apply:    sudo networkctl reload && sudo networkctl reconfigure br0
+#
+# networkd only reads *.conf in a drop-in directory, so the .disabled suffix
+# keeps this file inactive.
+[Network]
+# An empty Address= clears all addresses set by 05-br0.network
+Address=
+DHCP=no

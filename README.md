@@ -33,6 +33,7 @@ and CDP on all ports, advertising every management address.
 | `network/05-br0.netdev` | `/etc/systemd/network/` | Bridge: STP off, forward delay 0, multicast snooping off, `GroupForwardMask=0xfff8` |
 | `network/05-br0-ports.network` | `/etc/systemd/network/` | Enslave `lan1`/`lan2`, no addresses, no LLDP emit |
 | `network/05-br0.network` | `/etc/systemd/network/` | Mgmt addressing on `br0`: static + DHCPv4 (metric 200) + IPv6 link-local only |
+| `network/05-br0.network.d/10-no-ipv4.conf.disabled` | `/etc/systemd/network/05-br0.network.d/` | Optional drop-in: remove IPv4 from `br0` (inactive until renamed to `.conf`) |
 | `sbin/tzsp-mirror` | `/usr/local/sbin/` | TZSP mirror (Python 3, stdlib only) |
 | `systemd/tzsp-mirror.service` | `/etc/systemd/system/` | Runs the mirror; disables GRO/TSO/VLAN offload on the ports while running |
 | `etc/default/tzsp-mirror` | `/etc/default/` | Collector IP, capture interfaces, egress interface |
@@ -71,6 +72,34 @@ sudo systemctl start tzsp-mirror            # or enable --now to run at boot
 ```
 
 Adjust `05-br0.network` (static address) and interface names to your box.
+
+### Management addressing: bridge vs. management port
+
+`br0` and `wan1` are independent and normally sit on **different networks**:
+`wan1` gets DHCP on the management LAN, `br0` has a static address plus DHCP
+from whatever network is being tapped. Either can be used to reach the box,
+and both are advertised by LLDP/CDP and MNDP (see below).
+
+If the management port is available and the bridge should **not** have an IPv4
+address on the tapped network, enable the drop-in (IPv6 link-local stays):
+
+```sh
+sudo install -d /etc/systemd/network/05-br0.network.d
+sudo install -m 644 network/05-br0.network.d/10-no-ipv4.conf.disabled /etc/systemd/network/05-br0.network.d/
+
+# enable: br0 loses its static and DHCP IPv4 addresses
+sudo mv /etc/systemd/network/05-br0.network.d/10-no-ipv4.conf{.disabled,}
+sudo networkctl reload && sudo networkctl reconfigure br0
+
+# disable again
+sudo mv /etc/systemd/network/05-br0.network.d/10-no-ipv4.conf{,.disabled}
+sudo networkctl reload && sudo networkctl reconfigure br0
+```
+
+The drop-in sets an empty `Address=` (clears the addresses from
+`05-br0.network`) and `DHCP=no`. lldpd picks up the change by itself and stops
+advertising the `br0` IPv4 addresses. Make sure you are connected through
+`wan1` before enabling it.
 
 Verify:
 
@@ -170,8 +199,10 @@ configure system ip management pattern *
 - **All management addresses:** `pattern *` advertises every address
   (`wan1`, the static and DHCP addresses on `br0`, IPv6 link-locals), so a
   neighbor on the tapped side learns an address it can reach — normally the
-  `br0` one. Without it lldpd advertises only the first IPv4/IPv6 address,
-  usually `wan1`'s.
+  `br0` one, which is usually on a different network than `wan1`. Without it
+  lldpd advertises only the first IPv4/IPv6 address, usually `wan1`'s. The
+  pattern is global: every port advertises the same full list (lldpd has no
+  per-port management address).
 - **Side effect:** the box is no longer invisible on the tapped link. A device
   on `lan1` now lists two neighbors on that port: this box, and the device on
   `lan2` whose LLDP/CDP is forwarded across the bridge. lldpd likewise lists
