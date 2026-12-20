@@ -18,9 +18,14 @@ Hardware and OS links:
 ```
   host A ──── lan1 ┐            ┌ lan2 ──── host B         (tapped link)
                    └── br0 ─────┘
-                        │  (optional mgmt IPs on br0)
+                        │  (mgmt IPs on br0)
                    tzsp-mirror ── wan1 ──► Wireshark PC (UDP 37008)
+                        └─ or, if wan1 is not connected: back out through
+                           br0 across the tapped link ("bump in the wire")
 ```
+
+The TZSP stream follows the routing table: out the management port when it is
+connected, otherwise through the bridge itself.
 
 Also included: a MikroTik **MNDP announcer** (so the box shows up in Winbox
 neighbors with its IPv4/IPv6 addresses) and an **lldpd** config that sends LLDP
@@ -39,6 +44,7 @@ and CDP on all ports, advertising every management address.
 | `systemd/tzsp-mirror.service` | `/etc/systemd/system/` | Runs the mirror; disables GRO/TSO/VLAN offload on the ports while running |
 | `etc/default/tzsp-mirror` | `/etc/default/` | Collector IP, capture interfaces, egress interface |
 | `etc/sysctl.d/90-tzsp-mirror.conf` | `/etc/sysctl.d/` | `net.core.rmem_max` so the 32 MB capture buffer is honoured |
+| `etc/sysctl.d/90-capture-on-bridge-routing.conf` | `/etc/sysctl.d/` | `ignore_routes_with_linkdown`: an unplugged `wan1` stops attracting traffic, so routing (and TZSP) falls back to `br0` |
 | `sbin/mndp-announce` | `/usr/local/sbin/` | MNDP announcer (IPv4 broadcast + IPv6 `ff02::1`) |
 | `systemd/mndp-announce.service` | `/etc/systemd/system/` | Runs the announcer on `wan1 br0` |
 | `etc/default/lldpd`, `etc/lldpd.d/local.conf` | `/etc/default/`, `/etc/lldpd.d/` | LLDP + CDP on `wan1`, `lan1`, `lan2`, all management addresses |
@@ -64,7 +70,8 @@ sudo systemctl restart systemd-networkd     # bridge settings apply at creation
 sudo install -m 755 sbin/tzsp-mirror sbin/mndp-announce /usr/local/sbin/
 sudo install -m 644 systemd/*.service /etc/systemd/system/
 sudo install -m 644 etc/default/tzsp-mirror etc/default/lldpd /etc/default/
-sudo install -m 644 etc/sysctl.d/90-tzsp-mirror.conf /etc/sysctl.d/
+sudo install -m 644 etc/sysctl.d/90-tzsp-mirror.conf \
+    etc/sysctl.d/90-capture-on-bridge-routing.conf /etc/sysctl.d/
 sudo install -m 644 etc/lldpd.d/local.conf /etc/lldpd.d/
 sudoedit /etc/default/tzsp-mirror           # set TZSP_COLLECTOR
 sudo sysctl --system
@@ -131,8 +138,20 @@ journalctl -u tzsp-mirror -f
   once, on its ingress port. (Capturing on `br0` in promiscuous mode also sees
   forwarded frames, but every frame then reports `br0` — `PACKET_ORIGDEV` does
   not cross the bridge.)
-- Frames that are already TZSP are skipped (loop protection). Send the stream
-  out a non-bridge port (`--via wan1`), never across the tapped link.
+- **Egress follows the routing table** (`TZSP_VIA` empty): `wan1` when it is
+  connected, otherwise `br0`. Sent through `br0`, the stream travels across
+  the tapped link to the collector — a bump-in-the-wire tap that needs no
+  management port. It cannot loop: the box's own outgoing frames are excluded
+  by the capture filter, and frames that are already TZSP are skipped.
+  Costs of the `br0` path: the mirrored traffic is added to the tapped link
+  (fine at low rates; not for a busy link) and other captures on that link
+  will see the TZSP stream. Set `TZSP_VIA=wan1` to force the management port
+  (the stream is then never sent across the tapped link, and stops if `wan1`
+  is unplugged).
+- Fail-over to `br0` relies on `90-capture-on-bridge-routing.conf`: `wan1`
+  keeps its configuration without carrier (for the emergency address),
+  including its DHCP default route, and the kernel must ignore that route
+  while the link is down.
 - Full frames are mirrored; a 1514-byte frame plus headers exceeds a 1500 MTU,
   so each mirrored full-size frame leaves as **two IP fragments**.
 
@@ -145,7 +164,7 @@ comment after a value, so comments go on their own lines.
 |---|---|---|
 | `TZSP_COLLECTOR` | `192.0.2.10` | IP of the PC running Wireshark/dumpcap (placeholder in the repo — set your own) |
 | `TZSP_IFACES` | `"lan1 lan2"` | Interfaces to capture. Use the bridge ports to get the ingress port in each frame; `"br0"` also works but every frame then reports `br0` |
-| `TZSP_VIA` | `wan1` | Interface the TZSP stream leaves on. Must not be the bridge, or the stream goes back across the tapped link |
+| `TZSP_VIA` | *(empty)* | Empty = routing table decides (`wan1` if connected, else `br0`). Set an interface name (e.g. `wan1`) to force it |
 
 Other options are set on the `ExecStart=` line of the service:
 

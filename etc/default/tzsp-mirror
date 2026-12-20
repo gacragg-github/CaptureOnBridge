@@ -3,5 +3,7 @@
 TZSP_COLLECTOR=192.0.2.10
 # Interfaces to capture: the bridge ports (reports the ingress port per frame)
 TZSP_IFACES="lan1 lan2"
-# Interface the TZSP stream leaves on (not the bridge, or it loops onto the tapped link)
-TZSP_VIA=wan1
+# Egress interface for the TZSP stream. Empty = follow the routing table:
+# wan1 when it is connected, otherwise br0 (bump-in-the-wire: the stream is
+# sent across the tapped link). Set e.g. wan1 to force one interface.
+TZSP_VIA=
