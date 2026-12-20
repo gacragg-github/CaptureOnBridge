@@ -31,7 +31,7 @@ and CDP on all ports, advertising every management address.
 | Path | Installs to | Purpose |
 |---|---|---|
 | `network/05-br0.netdev` | `/etc/systemd/network/` | Bridge: STP off, forward delay 0, multicast snooping off, `GroupForwardMask=0xfff8` |
-| `network/05-br0-ports.network` | `/etc/systemd/network/` | Enslave `lan1`/`lan2`, no addresses, no LLDP emit |
+| `network/05-br0-ports.network` | `/etc/systemd/network/` | Enslave `lan1`/`lan2`, no addresses; networkd's own LLDP sender off (`EmitLLDP=no`) because lldpd sends LLDP/CDP on these ports |
 | `network/05-br0.network` | `/etc/systemd/network/` | Mgmt addressing on `br0`: static + DHCPv4 (metric 200) + IPv6 link-local only |
 | `network/05-br0.network.d/10-no-ipv4.conf.disabled` | `/etc/systemd/network/05-br0.network.d/` | Optional drop-in: remove IPv4 from `br0` (inactive until renamed to `.conf`) |
 | `sbin/tzsp-mirror` | `/usr/local/sbin/` | TZSP mirror (Python 3, stdlib only) |
@@ -123,6 +123,28 @@ journalctl -u tzsp-mirror -f
   out a non-bridge port (`--via wan1`), never across the tapped link.
 - Full frames are mirrored; a 1514-byte frame plus headers exceeds a 1500 MTU,
   so each mirrored full-size frame leaves as **two IP fragments**.
+
+### Configuration: `/etc/default/tzsp-mirror`
+
+Read by `tzsp-mirror.service` (`EnvironmentFile=`). systemd does not allow a
+comment after a value, so comments go on their own lines.
+
+| Variable | Example | Meaning |
+|---|---|---|
+| `TZSP_COLLECTOR` | `192.0.2.10` | IP of the PC running Wireshark/dumpcap (placeholder in the repo — set your own) |
+| `TZSP_IFACES` | `"lan1 lan2"` | Interfaces to capture. Use the bridge ports to get the ingress port in each frame; `"br0"` also works but every frame then reports `br0` |
+| `TZSP_VIA` | `wan1` | Interface the TZSP stream leaves on. Must not be the bridge, or the stream goes back across the tapped link |
+
+Other options are set on the `ExecStart=` line of the service:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--stats N` | `3600` | Log a stats line every N seconds (`0` = off); use `10` while testing |
+| `--port N` | `37008` | Collector UDP port (Wireshark decodes TZSP on 37008 by default) |
+| `--name S` | hostname | Value of the device-name tag |
+| `--no-tags` | off | Send the plain 5-byte TZSP header without option tags |
+
+After editing either file: `sudo systemctl daemon-reload && sudo systemctl restart tzsp-mirror`.
 
 ### TZSP tags added to every frame
 
