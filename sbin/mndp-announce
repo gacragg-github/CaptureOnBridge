@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Minimal MNDP (MikroTik Neighbor Discovery) announcer, IPv4 + IPv6."""
-import fcntl, os, socket, struct, sys, time
+import fcntl, json, os, socket, struct, subprocess, sys, time
 
 IFACES   = sys.argv[1:] or ["wan1", "lan1", "lan2"]
 INTERVAL = 30
@@ -21,7 +21,19 @@ def rd(path, default=""):
         return default
 
 def ipv4(ifn):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    """Best IPv4 for ifn: a DHCP (dynamic) address first, as it belongs to the
+    network the interface is attached to; otherwise the first static one."""
+    try:
+        out = subprocess.run(["ip", "-j", "-4", "addr", "show", "dev", ifn],
+                             capture_output=True, text=True, timeout=5).stdout
+        addrs = [a for link in json.loads(out or "[]")
+                 for a in link.get("addr_info", []) if a.get("scope") == "global"]
+        addrs.sort(key=lambda a: not a.get("dynamic", False))
+        if addrs:
+            return socket.inet_aton(addrs[0]["local"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)   # fallback: primary address
     try:
         return fcntl.ioctl(s.fileno(), SIOCGIFADDR,
                            struct.pack("256s", ifn.encode()[:15]))[20:24]

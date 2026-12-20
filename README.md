@@ -221,5 +221,17 @@ sudo lldpcli show neighbors summary # who is seen, per port
 
 Sends MikroTik Neighbor Discovery Protocol announcements every 30 s on the
 given interfaces (identity, version, platform, board, uptime, interface name,
-IPv4 and IPv6 address), over IPv4 broadcast and IPv6 `ff02::1`. Only announce
-on management interfaces, not on the bridge ports.
+IPv4 and IPv6 address), over IPv4 broadcast and IPv6 `ff02::1`. The box then
+shows up in Winbox's Neighbors list (and `/ip neighbor print`) with an address
+to connect to.
+
+- Run it on `wan1 br0` (the service default). The `br0` announcement is a
+  broadcast, so the bridge floods it out **both** `lan1` and `lan2`: devices on
+  either side of the tap and on the management LAN all see it. Don't list
+  `lan1`/`lan2` directly — they have no addresses, and a frame sent on a port
+  bypasses the bridge and reaches only that side.
+- Each announcement carries one IPv4 address. A **DHCP address is preferred**,
+  because it belongs to the network the interface is attached to; the static
+  `br0` address is used when there is no lease. So on the tapped network
+  Winbox shows the address handed out there, and on the management LAN the
+  `wan1` address.
