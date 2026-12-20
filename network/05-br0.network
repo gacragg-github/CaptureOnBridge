@@ -2,7 +2,8 @@
 Name=br0
 
 [Network]
-Address=192.168.0.196/24
+# Management on the tapped network: DHCP + IPv6 link-local.
+# The fixed emergency address lives on wan1 (05-wan1.network).
 DHCP=ipv4
 LinkLocalAddressing=ipv6
 IPv6AcceptRA=no

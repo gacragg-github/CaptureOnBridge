@@ -32,8 +32,9 @@ and CDP on all ports, advertising every management address.
 |---|---|---|
 | `network/05-br0.netdev` | `/etc/systemd/network/` | Bridge: STP off, forward delay 0, multicast snooping off, `GroupForwardMask=0xfff8` |
 | `network/05-br0-ports.network` | `/etc/systemd/network/` | Enslave `lan1`/`lan2`, no addresses; networkd's own LLDP sender off (`EmitLLDP=no`) because lldpd sends LLDP/CDP on these ports |
-| `network/05-br0.network` | `/etc/systemd/network/` | Mgmt addressing on `br0`: static + DHCPv4 (metric 200) + IPv6 link-local only |
-| `network/05-br0.network.d/10-no-ipv4.conf.disabled` | `/etc/systemd/network/05-br0.network.d/` | Optional drop-in: remove IPv4 from `br0` (inactive until renamed to `.conf`) |
+| `network/05-br0.network` | `/etc/systemd/network/` | Mgmt addressing on `br0`: DHCPv4 (metric 200) + IPv6 link-local |
+| `network/05-br0.network.d/10-no-ipv4.conf.disabled` | `/etc/systemd/network/05-br0.network.d/` | Optional drop-in: no IPv4 (DHCP off) on `br0` (inactive until renamed to `.conf`) |
+| `network/05-wan1.network` | `/etc/systemd/network/` | Management port: DHCP (metric 100) + fixed **emergency address `192.168.0.196/24`**, kept even without link |
 | `sbin/tzsp-mirror` | `/usr/local/sbin/` | TZSP mirror (Python 3, stdlib only) |
 | `systemd/tzsp-mirror.service` | `/etc/systemd/system/` | Runs the mirror; disables GRO/TSO/VLAN offload on the ports while running |
 | `etc/default/tzsp-mirror` | `/etc/default/` | Collector IP, capture interfaces, egress interface |
@@ -49,8 +50,10 @@ Both services run as a `DynamicUser` with only `CAP_NET_RAW`.
 ```sh
 sudo apt install ethtool lldpd python3
 
-# bridge
-sudo install -m 644 network/05-br0* /etc/systemd/network/
+# bridge + management port
+sudo install -m 644 network/05-br0.netdev network/05-br0.network \
+    network/05-br0-ports.network network/05-wan1.network /etc/systemd/network/
+# 05-wan1.network overrides netplan's DHCP config for wan1 (05-* sorts first).
 # Armbian's netplan file matches "lan*" with DHCP, which would win over the
 # bridge config: remove the "all-lan-interfaces" block from
 # /etc/netplan/10-dhcp-all-interfaces.yaml, then:
@@ -71,14 +74,23 @@ sudo systemctl restart lldpd
 sudo systemctl start tzsp-mirror            # or enable --now to run at boot
 ```
 
-Adjust `05-br0.network` (static address) and interface names to your box.
+Adjust `05-wan1.network` (emergency address) and interface names to your box.
+If you are connected over `wan1` while applying network changes, arm a
+rollback first, e.g.
+`sudo systemd-run --on-active=180 --unit=net-rollback <restore command>`, and
+stop `net-rollback.timer` once you can still log in.
 
 ### Management addressing: bridge vs. management port
 
 `br0` and `wan1` are independent and normally sit on **different networks**:
-`wan1` gets DHCP on the management LAN, `br0` has a static address plus DHCP
-from whatever network is being tapped. Either can be used to reach the box,
-and both are advertised by LLDP/CDP and MNDP (see below).
+
+| Interface | Addresses | Use |
+|---|---|---|
+| `wan1` (management port) | DHCP + **`192.168.0.196/24`** (always present) + IPv6 link-local | Normal management; emergency access by plugging a laptop with a `192.168.0.x/24` address straight into `wan1` |
+| `br0` (bridge) | DHCP from the tapped network + IPv6 link-local | Reach the box from the tapped network when `wan1` is not connected |
+
+Both are advertised by LLDP/CDP and MNDP (see below), so the box can be found
+from either side.
 
 If the management port is available and the bridge should **not** have an IPv4
 address on the tapped network, enable the drop-in (IPv6 link-local stays):
@@ -87,7 +99,7 @@ address on the tapped network, enable the drop-in (IPv6 link-local stays):
 sudo install -d /etc/systemd/network/05-br0.network.d
 sudo install -m 644 network/05-br0.network.d/10-no-ipv4.conf.disabled /etc/systemd/network/05-br0.network.d/
 
-# enable: br0 loses its static and DHCP IPv4 addresses
+# enable: br0 releases its DHCP IPv4 address
 sudo mv /etc/systemd/network/05-br0.network.d/10-no-ipv4.conf{.disabled,}
 sudo networkctl reload && sudo networkctl reconfigure br0
 
@@ -96,10 +108,10 @@ sudo mv /etc/systemd/network/05-br0.network.d/10-no-ipv4.conf{,.disabled}
 sudo networkctl reload && sudo networkctl reconfigure br0
 ```
 
-The drop-in sets an empty `Address=` (clears the addresses from
-`05-br0.network`) and `DHCP=no`. lldpd picks up the change by itself and stops
-advertising the `br0` IPv4 addresses. Make sure you are connected through
-`wan1` before enabling it.
+The drop-in sets `DHCP=no` (and an empty `Address=`, which clears any static
+address you may have added to `05-br0.network`). lldpd picks up the change by
+itself and stops advertising the `br0` IPv4 address. Make sure you are
+connected through `wan1` before enabling it.
 
 Verify:
 
@@ -219,7 +231,8 @@ configure system ip management pattern *
   management port is not connected. Port IDs are the interface names; the
   chassis ID is `wan1`'s MAC (stable across reboots).
 - **All management addresses:** `pattern *` advertises every address
-  (`wan1`, the static and DHCP addresses on `br0`, IPv6 link-locals), so a
+  (`wan1`'s DHCP and emergency addresses, the DHCP address on `br0`, IPv6
+  link-locals), so a
   neighbor on the tapped side learns an address it can reach — normally the
   `br0` one, which is usually on a different network than `wan1`. Without it
   lldpd advertises only the first IPv4/IPv6 address, usually `wan1`'s. The
@@ -253,7 +266,7 @@ to connect to.
   `lan1`/`lan2` directly — they have no addresses, and a frame sent on a port
   bypasses the bridge and reaches only that side.
 - Each announcement carries one IPv4 address. A **DHCP address is preferred**,
-  because it belongs to the network the interface is attached to; the static
-  `br0` address is used when there is no lease. So on the tapped network
-  Winbox shows the address handed out there, and on the management LAN the
-  `wan1` address.
+  because it belongs to the network the interface is attached to; a static
+  address is used when there is no lease (on `wan1`: the emergency address
+  `192.168.0.196`). So on the tapped network Winbox shows the address handed
+  out there, and on the management LAN the `wan1` address.

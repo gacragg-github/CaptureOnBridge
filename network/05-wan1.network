@@ -1,0 +1,19 @@
+# Management port.
+# Named 05-* so it is used instead of Armbian's netplan-generated
+# 10-netplan-*.network (networkd uses the first matching file by name).
+# Mirrors netplan's DHCP settings and adds a fixed emergency address.
+[Match]
+Name=wan1
+
+[Network]
+DHCP=yes
+LinkLocalAddressing=ipv6
+IPv6PrivacyExtensions=yes
+# Emergency / well-known address: always configured, even without carrier
+Address=192.168.0.196/24
+ConfigureWithoutCarrier=yes
+IgnoreCarrierLoss=yes
+
+[DHCP]
+RouteMetric=100
+UseMTU=true

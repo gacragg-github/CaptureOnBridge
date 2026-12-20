@@ -1,4 +1,4 @@
-# Drop-in: remove IPv4 from br0 (static address and DHCP), keep IPv6 link-local.
+# Drop-in: no IPv4 on br0 (DHCP off, any static address cleared), keep IPv6 link-local.
 # Use when the management port (wan1) is available and the bridge should not
 # have an IPv4 address on the tapped network.
 #
@@ -9,6 +9,6 @@
 # networkd only reads *.conf in a drop-in directory, so the .disabled suffix
 # keeps this file inactive.
 [Network]
-# An empty Address= clears all addresses set by 05-br0.network
+# An empty Address= clears any addresses set in 05-br0.network
 Address=
 DHCP=no
