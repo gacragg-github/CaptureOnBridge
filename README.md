@@ -23,8 +23,8 @@ Hardware and OS links:
 ```
 
 Also included: a MikroTik **MNDP announcer** (so the box shows up in Winbox
-neighbors with its IPv4/IPv6 addresses) and an **lldpd** config limited to the
-management port.
+neighbors with its IPv4/IPv6 addresses) and an **lldpd** config that sends LLDP
+and CDP on all ports, advertising every management address.
 
 ## Contents
 
@@ -39,7 +39,7 @@ management port.
 | `etc/sysctl.d/90-tzsp-mirror.conf` | `/etc/sysctl.d/` | `net.core.rmem_max` so the 32 MB capture buffer is honoured |
 | `sbin/mndp-announce` | `/usr/local/sbin/` | MNDP announcer (IPv4 broadcast + IPv6 `ff02::1`) |
 | `systemd/mndp-announce.service` | `/etc/systemd/system/` | Runs the announcer on `wan1 br0` |
-| `etc/default/lldpd`, `etc/lldpd.d/local.conf` | `/etc/default/`, `/etc/lldpd.d/` | LLDP + CDP, only on `wan1` |
+| `etc/default/lldpd`, `etc/lldpd.d/local.conf` | `/etc/default/`, `/etc/lldpd.d/` | LLDP + CDP on `wan1`, `lan1`, `lan2`, all management addresses |
 
 Both services run as a `DynamicUser` with only `CAP_NET_RAW`.
 
@@ -150,6 +150,41 @@ bursts. It is fine for light traffic.
   rate the mirror stream alone would exceed the 1G egress port.
 - The RTL8125B ports get a random MAC on every boot (`r8169: can't read MAC
   address`); `br0` keeps a stable MAC derived from the machine ID.
+
+## LLDP / CDP (lldpd)
+
+`etc/default/lldpd` sets `DAEMON_ARGS="-cc"`: CDP enabled and sent even when
+no CDP neighbor has been seen. `etc/lldpd.d/local.conf`:
+
+```
+configure system interface pattern wan1,lan1,lan2
+configure lldp portidsubtype ifname
+configure system description "NanoPi R5S Armbian trixie"
+configure system ip management pattern *
+```
+
+- **All ports:** LLDP and CDP go out `wan1` *and* both bridge ports, so the
+  switches/hosts on either side of the tap see the box even when the
+  management port is not connected. Port IDs are the interface names; the
+  chassis ID is `wan1`'s MAC (stable across reboots).
+- **All management addresses:** `pattern *` advertises every address
+  (`wan1`, the static and DHCP addresses on `br0`, IPv6 link-locals), so a
+  neighbor on the tapped side learns an address it can reach — normally the
+  `br0` one. Without it lldpd advertises only the first IPv4/IPv6 address,
+  usually `wan1`'s.
+- **Side effect:** the box is no longer invisible on the tapped link. A device
+  on `lan1` now lists two neighbors on that port: this box, and the device on
+  `lan2` whose LLDP/CDP is forwarded across the bridge. lldpd likewise lists
+  the far-side devices as neighbors on each bridge port.
+- **Invisible-tap variant:** set `configure system interface pattern wan1` and
+  drop the management line; the bridge still forwards everyone else's
+  LLDP/CDP untouched.
+
+```sh
+sudo systemctl restart lldpd
+sudo lldpcli show interfaces        # what is sent, per port
+sudo lldpcli show neighbors summary # who is seen, per port
+```
 
 ## mndp-announce
 
