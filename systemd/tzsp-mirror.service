@@ -8,7 +8,7 @@ EnvironmentFile=/etc/default/tzsp-mirror
 # Show frames as on the wire: no GRO super-frames, keep VLAN tags in-band
 ExecStartPre=-+/usr/sbin/ethtool -K lan1 gro off gso off tso off rxvlan off txvlan off
 ExecStartPre=-+/usr/sbin/ethtool -K lan2 gro off gso off tso off rxvlan off txvlan off
-ExecStart=/usr/local/sbin/tzsp-mirror --stats 3600 --via ${TZSP_VIA} ${TZSP_COLLECTOR} $TZSP_IFACES
+ExecStart=/usr/local/sbin/tzsp-mirror --stats 3600 --via=${TZSP_VIA} --filter=${TZSP_FILTER} ${TZSP_COLLECTOR} $TZSP_IFACES
 # Restore offloads when the mirror stops
 ExecStopPost=-+/usr/sbin/ethtool -K lan1 gro on gso on tso on rxvlan on txvlan on
 ExecStopPost=-+/usr/sbin/ethtool -K lan2 gro on gso on tso on rxvlan on txvlan on

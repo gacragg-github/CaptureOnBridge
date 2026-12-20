@@ -54,7 +54,7 @@ Both services run as a `DynamicUser` with only `CAP_NET_RAW`.
 ## Install
 
 ```sh
-sudo apt install ethtool lldpd python3
+sudo apt install ethtool lldpd python3 tcpdump
 
 # bridge + management port
 sudo install -m 644 network/05-br0.netdev network/05-br0.network \
@@ -165,6 +165,7 @@ comment after a value, so comments go on their own lines.
 | `TZSP_COLLECTOR` | `192.0.2.10` | IP of the PC running Wireshark/dumpcap (placeholder in the repo — set your own) |
 | `TZSP_IFACES` | `"lan1 lan2"` | Interfaces to capture. Use the bridge ports to get the ingress port in each frame; `"br0"` also works but every frame then reports `br0` |
 | `TZSP_VIA` | *(empty)* | Empty = routing table decides (`wan1` if connected, else `br0`). Set an interface name (e.g. `wan1`) to force it |
+| `TZSP_FILTER` | *(empty)* | pcap filter (tcpdump / Wireshark capture-filter syntax) limiting what is mirrored, e.g. `"not tcp port 22"`. Empty = everything. See [Filtering](#filtering-what-is-mirrored) |
 
 Other options are set on the `ExecStart=` line of the service:
 
@@ -174,8 +175,38 @@ Other options are set on the `ExecStart=` line of the service:
 | `--port N` | `37008` | Collector UDP port (Wireshark decodes TZSP on 37008 by default) |
 | `--name S` | hostname | Value of the device-name tag |
 | `--no-tags` | off | Send the plain 5-byte TZSP header without option tags |
+| `--filter EXPR` | *(empty)* | Same as `TZSP_FILTER` (the service passes it through) |
 
 After editing either file: `sudo systemctl daemon-reload && sudo systemctl restart tzsp-mirror`.
+
+### Filtering what is mirrored
+
+`TZSP_FILTER` takes a normal pcap filter expression. At start-up the mirror
+compiles it with `tcpdump -y EN10MB -ddd` into classic BPF and appends it to its
+own kernel filter (after the "received on a capture port" checks). Frames the
+filter rejects are dropped in the kernel and never reach the Python process, so
+filtering also lowers the CPU cost. The bridge itself is not affected: it keeps
+forwarding everything; only the copy sent to the collector is filtered.
+
+```sh
+# /etc/default/tzsp-mirror
+TZSP_FILTER="not tcp port 22"                                   # skip SSH
+TZSP_FILTER="host 192.168.50.21 or arp or stp or ether proto 0x88cc"  # one host + L2 control
+TZSP_FILTER="vlan 20 and udp"                                   # VLAN tags are in-band (offload off)
+```
+
+```sh
+sudo systemctl restart tzsp-mirror
+journalctl -u tzsp-mirror -n 1     # "... filter: not tcp port 22"
+```
+
+- Needs `tcpdump` on the box (only to compile the expression; the mirror does
+  not run tcpdump while capturing).
+- An invalid expression stops the service with tcpdump's error message in the
+  journal.
+- Filters see frames exactly as received on the port, with VLAN tags in the
+  frame (the service turns VLAN offload off), so `vlan` filters work.
+- The stats line counts only frames that passed the filter (`kernel_rx`).
 
 ### TZSP tags added to every frame
 

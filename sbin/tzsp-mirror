@@ -13,8 +13,11 @@ bridge forwards, tagged with the port each frame arrived on.
     40 packet id (sequence; gaps at the receiver = transport loss)
     80 device name, 81 capture location (ingress port), 82 kernel rx timestamp
 - Skips frames that are already TZSP (loop protection)
+- Optional pcap filter (--filter "tcp port 80"): compiled with tcpdump into
+  classic BPF and run in the kernel after the checks above, so frames it
+  rejects never reach this process
 """
-import argparse, collections, ctypes, select, socket, struct, sys, time
+import argparse, collections, ctypes, select, shutil, socket, struct, subprocess, sys, time
 
 ETH_P_ALL             = 0x0003
 PACKET_OUTGOING       = 4
@@ -41,6 +44,8 @@ ap.add_argument("--via", default="", help="force the egress interface for the TZ
 ap.add_argument("--stats", type=int, default=3600, help="seconds between stats lines (0=off)")
 ap.add_argument("--name", default=socket.gethostname(), help="TZSP device name tag")
 ap.add_argument("--no-tags", action="store_true", help="plain TZSP header, no option tags")
+ap.add_argument("--filter", default="",
+                help='pcap filter expression, e.g. "not tcp port 22" (empty = everything)')
 a = ap.parse_args()
 
 
@@ -64,18 +69,48 @@ def is_tzsp(f):
     return len(f) >= u + 4 and int.from_bytes(f[u + 2:u + 4], "big") == a.port
 
 
-def attach_filter(sock, ifindexes):
-    """cBPF: reject outgoing; accept only if ifindex is in the list."""
+RET_K = 0x06
+ACCEPT_ALL = [(RET_K, 0, 0, 0x40000)]           # accept whole frame
+
+
+def compile_filter(expr):
+    """Compile a pcap filter expression to classic BPF with tcpdump.
+
+    Returns a list of (code, jt, jf, k). Compiled for Ethernet with VLAN tags
+    in-band, which matches the service (VLAN offload is turned off)."""
+    if not expr.strip():
+        return ACCEPT_ALL
+    tcpdump = shutil.which("tcpdump") or "/usr/bin/tcpdump"
+    try:
+        r = subprocess.run([tcpdump, "-y", "EN10MB", "-s", "262144", "-ddd", expr],
+                           capture_output=True, text=True, timeout=10)
+    except OSError as e:
+        sys.exit(f"--filter needs tcpdump to compile the expression: {e}")
+    if r.returncode != 0:
+        sys.exit(f"bad --filter {expr!r}: {r.stderr.strip()}")
+    lines = r.stdout.split("\n")
+    count = int(lines[0])
+    prog = [tuple(int(x) for x in ln.split()) for ln in lines[1:1 + count]]
+    if len(prog) != count:
+        sys.exit(f"could not parse tcpdump -ddd output for {expr!r}")
+    return prog
+
+
+def attach_filter(sock, ifindexes, user_prog):
+    """cBPF: reject outgoing; accept only if ifindex is in the list, then run
+    the user's (pcap-compiled) program, whose return value decides."""
     AD = 0xfffff000                     # SKF_AD_OFF (-0x1000)
-    LD_ABS, JEQ, RET = 0x20, 0x15, 0x06
+    LD_ABS, JEQ, RET = 0x20, 0x15, RET_K
     n = len(ifindexes)
     prog = [(LD_ABS, 0, 0, AD + 4),             # A = pkttype
             (JEQ, n + 1, 0, PACKET_OUTGOING),   # outgoing -> reject
             (LD_ABS, 0, 0, AD + 8)]             # A = ifindex
     for k, ix in enumerate(ifindexes):
-        prog.append((JEQ, n - k, 0, ix))        # match -> accept
-    prog += [(RET, 0, 0, 0),                    # reject
-             (RET, 0, 0, 0x40000)]              # accept whole frame
+        prog.append((JEQ, n - k, 0, ix))        # match -> user program
+    prog.append((RET, 0, 0, 0))                 # reject
+    prog += user_prog                           # relative jumps: position-independent
+    if len(prog) > 4096:
+        sys.exit("filter too long (BPF limit is 4096 instructions)")
     buf = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *i) for i in prog))
     fprog = struct.pack("HL", len(prog), ctypes.addressof(buf))
     sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER, fprog)
@@ -92,7 +127,7 @@ dst = (a.collector, a.port)
 # --- capture socket ---
 idx = {socket.if_nametoindex(i): i for i in a.ifaces}
 cap = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
-_keep = attach_filter(cap, list(idx))
+_keep = attach_filter(cap, list(idx), compile_filter(a.filter))
 cap.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 << 20)
 cap.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
 cap.setsockopt(SOL_PACKET, PACKET_ORIGDEV, 1)
@@ -113,7 +148,8 @@ cap.getsockopt(SOL_PACKET, PACKET_STATISTICS, 8)  # reset counters
 print(f"mirroring {' '.join(a.ifaces)} -> {a.collector}:{a.port}"
       + (f" via {a.via}" if a.via else "")
       + f", rcvbuf={cap.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)}"
-      + (", tags off" if a.no_tags else f", tags on (name={a.name})"), flush=True)
+      + (", tags off" if a.no_tags else f", tags on (name={a.name})")
+      + (f", filter: {a.filter}" if a.filter.strip() else ", filter: none"), flush=True)
 
 # Static part of the TZSP header per ingress port (version 1, received, Ethernet)
 BASE = struct.pack(">BBH", 1, 0, 1)
