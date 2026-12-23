@@ -1,3 +1,6 @@
 # Uncomment to start SNMP subagent and enable CDP, SONMP and EDP protocol
 #DAEMON_ARGS="-x -c -s -e"
-DAEMON_ARGS="-cc"
+# -ccccc: CDPv1 off, CDPv2 always sent (Cisco switches here speak v2 only).
+# -H 0:   no neighbor filtering. The bridge forwards everyone's LLDP/CDP, so
+#         the default filter hides other inline taps and can stop LLDP output.
+DAEMON_ARGS="-ccccc -H 0"

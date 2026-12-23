@@ -266,8 +266,19 @@ bursts. It is fine for light traffic.
 
 ## LLDP / CDP (lldpd)
 
-`etc/default/lldpd` sets `DAEMON_ARGS="-cc"`: CDP enabled and sent even when
-no CDP neighbor has been seen. `etc/lldpd.d/local.conf`:
+`etc/default/lldpd` sets `DAEMON_ARGS="-ccccc -H 0"`:
+
+- `-ccccc`: CDPv1 off, CDPv2 always sent, even before any CDP neighbor is
+  seen. (`-cc` sends CDPv1 always and v2 only once a CDP peer is heard, so
+  both versions end up on the wire.)
+- `-H 0`: no neighbor filtering. Because the bridge forwards everyone's
+  LLDP/CDP, lldpd's default filter sees several protocols on one port, keeps
+  only the protocol fewer neighbors use, and hides the rest. With several of
+  these taps in series that hides the other taps. Its outgoing filter also
+  drops LLDP on ports where only CDP is heard, and the taps then copy each
+  other's choice.
+
+`etc/lldpd.d/local.conf`:
 
 ```
 configure system interface pattern wan1,lan1,lan2
