@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""l2-neighbors: list neighbors announcing themselves with MNDP, LLDP or CDP.
+
+Like mactelnet's `mndp`, but one table for all three protocols, with IPv4
+and IPv6 columns (mndp shows IPv4 only) and the interface each was heard on.
+
+    sudo l2-neighbors                  # all physical NICs, until Ctrl+C
+    sudo l2-neighbors -i lan1 -i lan2 -t 65
+    sudo l2-neighbors --proto lldp,cdp --json
+
+Needs CAP_NET_RAW (root). Reads frames from one AF_PACKET socket, narrowed by
+a kernel BPF filter compiled with tcpdump when it is installed. On a
+transparent bridge (GroupForwardMask) every device on the segment is heard,
+not only the cabled neighbor, so the same device can appear on both ports.
+
+MNDP: UDP 5678, IPv4 broadcast or IPv6 ff02::1. TLVs: 1 MAC, 5 identity,
+7 version, 8 platform, 10 uptime (LE), 12 board, 15 IPv6, 16 interface,
+17 IPv4.
+"""
+import argparse, ctypes, ipaddress, json, os, shutil, socket, struct, subprocess, sys, time
+
+ETH_P_ALL = 0x0003
+SOL_PACKET, PACKET_ADD_MEMBERSHIP, PACKET_MR_MULTICAST, PACKET_ORIGDEV = 263, 1, 0, 9
+PACKET_OUTGOING = 4
+SO_ATTACH_FILTER = 26
+LLDP_MAC = bytes.fromhex("0180c200000e")
+CDP_MAC = bytes.fromhex("01000ccccccc")
+CDP_SNAP = bytes.fromhex("aaaa0300000c2000")
+MNDP_PORT = 5678
+BPF_EXPR = ("ether proto 0x88cc or ether dst 01:00:0c:cc:cc:cc or udp port 5678 or "
+            "(vlan and (ether proto 0x88cc or ether dst 01:00:0c:cc:cc:cc or udp port 5678))")
+
+
+def mac_str(b):
+    return ":".join(f"{x:02x}" for x in b)
+
+
+def text(b):
+    return b.decode("utf-8", "replace").strip("\x00").strip()
+
+
+def uptime_str(s):
+    d, s = divmod(s, 86400)
+    return f"up {d}d{s // 3600}h"
+
+
+# --- parsers: each returns a dict of neighbor fields, or None -------------
+
+def parse_mndp(p, src_ip):
+    if len(p) < 8:
+        return None                        # discovery request, no TLVs
+    n = {"proto": "MNDP", "ipv4": [], "ipv6": []}
+    extra = {}
+    i = 4                                  # 2 bytes header, 2 bytes sequence
+    while i + 4 <= len(p):
+        t, ln = struct.unpack_from(">HH", p, i)
+        v = p[i + 4:i + 4 + ln]
+        i += 4 + ln
+        if t == 1 and ln == 6:    n["mac"] = mac_str(v)
+        elif t == 5:              n["name"] = text(v)
+        elif t == 7:              extra["version"] = text(v)
+        elif t == 8:              extra["platform"] = text(v)
+        elif t == 10 and ln == 4: extra["uptime"] = uptime_str(struct.unpack("<I", v)[0])
+        elif t == 12:             extra["board"] = text(v)
+        elif t == 16:             n["port"] = text(v)
+        elif t == 15 and ln == 16: n["ipv6"].append(str(ipaddress.IPv6Address(v)))
+        elif t == 17 and ln == 4:  n["ipv4"].append(str(ipaddress.IPv4Address(v)))
+    if "mac" not in n:
+        return None
+    # older senders put no address TLV: the packet source is the address
+    n["ipv4"] = [a for a in n["ipv4"] if a != "0.0.0.0"]   # port without IPv4
+    if src_ip.version == 4 and not n["ipv4"] and not src_ip.is_unspecified:
+        n["ipv4"].append(str(src_ip))
+    if src_ip.version == 6 and str(src_ip) not in n["ipv6"]:
+        n["ipv6"].append(str(src_ip))
+    n["desc"] = " ".join(x for x in (extra.get("platform"), extra.get("version"),
+                                     extra.get("board"), extra.get("uptime")) if x)
+    return n
+
+
+def parse_lldp(p):
+    n = {"proto": "LLDP", "ipv4": [], "ipv6": []}
+    port_descr = None
+    i = 0
+    while i + 2 <= len(p):
+        hdr, = struct.unpack_from(">H", p, i)
+        t, ln = hdr >> 9, hdr & 0x1ff
+        v = p[i + 2:i + 2 + ln]
+        i += 2 + ln
+        if t == 0:
+            break
+        if t == 1 and v:                               # chassis ID
+            n["mac"] = mac_str(v[1:7]) if v[0] == 4 and ln == 7 else text(v[1:])
+        elif t == 2 and v:                             # port ID
+            n["port"] = mac_str(v[1:7]) if v[0] == 3 and ln == 7 else text(v[1:])
+        elif t == 4:  port_descr = text(v)
+        elif t == 5:  n["name"] = text(v)
+        elif t == 6:  n["desc"] = " ".join(text(v).split())
+        elif t == 8 and len(v) >= 2:                   # management address
+            alen, sub = v[0] - 1, v[1]
+            a = v[2:2 + alen]
+            if sub == 1 and alen == 4:   n["ipv4"].append(str(ipaddress.IPv4Address(a)))
+            elif sub == 2 and alen == 16: n["ipv6"].append(str(ipaddress.IPv6Address(a)))
+    if port_descr and (":" in n.get("port", "") or not n.get("port")):
+        n["port"] = port_descr                         # MAC port IDs say little
+    return n
+
+
+def cdp_addrs(v, n):
+    if len(v) < 4:
+        return
+    count, = struct.unpack_from(">I", v, 0)
+    i = 4
+    for _ in range(count):
+        if i + 2 > len(v):
+            return
+        ptype, plen = v[i], v[i + 1]
+        proto = v[i + 2:i + 2 + plen]
+        alen, = struct.unpack_from(">H", v, i + 2 + plen)
+        a = v[i + 4 + plen:i + 4 + plen + alen]
+        i += 4 + plen + alen
+        if ptype == 1 and proto == b"\xcc" and alen == 4:
+            s = str(ipaddress.IPv4Address(a))
+            if s not in n["ipv4"]: n["ipv4"].append(s)
+        elif ptype == 2 and proto.endswith(b"\x86\xdd") and alen == 16:
+            s = str(ipaddress.IPv6Address(a))
+            if s not in n["ipv6"]: n["ipv6"].append(s)
+
+
+def parse_cdp(p, src):
+    if len(p) < 4:
+        return None
+    n = {"proto": f"CDPv{p[0]}", "mac": mac_str(src), "ipv4": [], "ipv6": []}
+    platform = version = None
+    i = 4                                  # version, TTL, checksum
+    while i + 4 <= len(p):
+        t, ln = struct.unpack_from(">HH", p, i)
+        if ln < 4:
+            break
+        v = p[i + 4:i + ln]
+        i += ln
+        if t == 0x01:   n["name"] = text(v)
+        elif t == 0x03: n["port"] = text(v)
+        elif t == 0x05: version = text(v).splitlines()[0] if text(v) else None
+        elif t == 0x06: platform = text(v)
+        elif t in (0x02, 0x16): cdp_addrs(v, n)
+    n["desc"] = " ".join(x for x in (platform, version) if x)
+    return n
+
+
+def parse_frame(f):
+    """Returns (neighbor dict, vlan id or None) for MNDP/LLDP/CDP frames."""
+    if len(f) < 14:
+        return None, None
+    dst, src = f[0:6], f[6:12]
+    et, = struct.unpack_from(">H", f, 12)
+    off, vlan = 14, None
+    while et in (0x8100, 0x88a8) and len(f) >= off + 4:
+        tci, et = struct.unpack_from(">HH", f, off)
+        vlan, off = tci & 0x0fff, off + 4
+    p = f[off:]
+    n = None
+    if et == 0x88cc:
+        n = parse_lldp(p)
+        n.setdefault("mac", mac_str(src))
+    elif et <= 1500 and dst == CDP_MAC and p[:8] == CDP_SNAP:
+        n = parse_cdp(p[8:], src)
+    elif et == 0x0800 and len(p) >= 28 and p[9] == 17:
+        ihl = (p[0] & 0x0f) * 4
+        sport, dport = struct.unpack_from(">HH", p, ihl)
+        if MNDP_PORT in (sport, dport):
+            n = parse_mndp(p[ihl + 8:], ipaddress.IPv4Address(p[12:16]))
+    elif et == 0x86dd and len(p) >= 48 and p[6] == 17:   # no extension headers
+        sport, dport = struct.unpack_from(">HH", p, 40)
+        if MNDP_PORT in (sport, dport):
+            n = parse_mndp(p[48:], ipaddress.IPv6Address(p[8:24]))
+    return n, vlan
+
+
+# --- capture ---------------------------------------------------------------
+
+def default_ifaces():
+    """Physical NICs (have a device), i.e. bridge ports rather than br0 and
+    VLAN sub-interfaces, so each frame is reported once, on its ingress port."""
+    return sorted(i for i in os.listdir("/sys/class/net")
+                  if os.path.exists(f"/sys/class/net/{i}/device"))
+
+
+def attach_bpf(sock):
+    tcpdump = shutil.which("tcpdump") or "/usr/bin/tcpdump"
+    try:
+        r = subprocess.run([tcpdump, "-y", "EN10MB", "-ddd", BPF_EXPR],
+                           capture_output=True, text=True, timeout=10)
+        lines = r.stdout.split("\n")
+        prog = [tuple(int(x) for x in ln.split()) for ln in lines[1:1 + int(lines[0])]]
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        print("note: tcpdump not available, reading all frames in Python", file=sys.stderr)
+        return None
+    buf = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *i) for i in prog))
+    sock.setsockopt(socket.SOL_SOCKET, SO_ATTACH_FILTER,
+                    struct.pack("HL", len(prog), ctypes.addressof(buf)))
+    return buf                             # keep alive while the socket exists
+
+
+COLS = [("PROTO", "proto"), ("IFACE", "iface"), ("MAC", "mac"), ("IPv4", "ipv4"),
+        ("IPv6", "ipv6"), ("NAME", "name"), ("PORT", "port"), ("DESCRIPTION", "desc")]
+LIVE_W = [5, 8, 17, 15, 25, 18, 12, 0]     # live lines: fixed widths, longer values push right
+
+
+def cell(n, key, wide):
+    v = n.get(key) or ""
+    if isinstance(v, list):
+        v = ",".join(v)
+    if key == "desc" and not wide and len(v) > 60:
+        v = v[:57] + "..."
+    return v
+
+
+def table(rows, wide):
+    w = [max([len(h)] + [len(cell(r, k, wide)) for r in rows]) for h, k in COLS]
+    out = ["  ".join(h.ljust(x) for (h, _), x in zip(COLS, w)).rstrip()]
+    for r in rows:
+        out.append("  ".join(cell(r, k, wide).ljust(x) for (_, k), x in zip(COLS, w)).rstrip())
+    return "\n".join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("-i", "--iface", action="append",
+                    help="interface to listen on (repeatable; default: all physical NICs)")
+    ap.add_argument("-t", "--time", type=float, default=0,
+                    help="stop after this many seconds (default: run until Ctrl+C)")
+    ap.add_argument("--proto", default="mndp,lldp,cdp",
+                    help="comma-separated subset of mndp,lldp,cdp")
+    ap.add_argument("--json", action="store_true", help="one JSON object per new/changed neighbor")
+    ap.add_argument("-q", "--quiet", action="store_true", help="no live lines, only the final table")
+    ap.add_argument("-w", "--wide", action="store_true", help="do not shorten descriptions")
+    a = ap.parse_args()
+
+    ifaces = a.iface or default_ifaces()
+    want = {p.strip().lower() for p in a.proto.split(",")}
+    ix = {}
+    for i in ifaces:
+        try:
+            ix[socket.if_nametoindex(i)] = i
+        except OSError:
+            sys.exit(f"no such interface: {i}")
+    names = set(ix.values())
+
+    try:
+        s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+    except PermissionError:
+        sys.exit("needs CAP_NET_RAW: run with sudo")
+    s.setsockopt(SOL_PACKET, PACKET_ORIGDEV, 1)          # report the bridge port, not br0
+    for k in ix:                                         # LLDP/CDP multicast even without lldpd
+        for m in (LLDP_MAC, CDP_MAC):
+            s.setsockopt(SOL_PACKET, PACKET_ADD_MEMBERSHIP,
+                         struct.pack("iHH8s", k, PACKET_MR_MULTICAST, 6, m))
+    _keep = attach_bpf(s)
+    s.settimeout(0.5)
+
+    if not a.json:
+        print(f"Listening on {', '.join(ifaces)} for {', '.join(sorted(want)).upper()}."
+              f" {'Stops after %gs.' % a.time if a.time else 'Ctrl+C to stop.'}", file=sys.stderr)
+    seen = {}
+    end = time.monotonic() + a.time if a.time else None
+    live_header = False
+    try:
+        while end is None or time.monotonic() < end:
+            try:
+                f, addr = s.recvfrom(65535)
+            except socket.timeout:
+                continue
+            # addr = (ifname, ethertype, pkttype, hatype, mac)
+            if addr[2] == PACKET_OUTGOING or addr[0] not in names:
+                continue
+            try:
+                n, vlan = parse_frame(f)
+            except (struct.error, ValueError, IndexError):
+                continue                                 # malformed frame
+            if not n or n["proto"][:4].lower().rstrip("v") not in want:
+                continue
+            n["iface"] = addr[0] + (f".{vlan}" if vlan is not None else "")
+            key = (n["proto"], n["iface"], mac_str(f[6:12]))
+            old = seen.get(key)
+            n["seen"] = (old or {}).get("seen", 0) + 1
+            n["last"] = time.strftime("%H:%M:%S")
+            changed = not old or any(old.get(k) != n.get(k) for _, k in COLS)
+            seen[key] = n
+            if changed and not a.quiet:
+                if a.json:
+                    print(json.dumps(n), flush=True)
+                else:
+                    if not live_header:
+                        print(" ".join(h.ljust(x) for (h, _), x in zip(COLS, LIVE_W)), flush=True)
+                        live_header = True
+                    print(" ".join((cell(n, k, a.wide) or "-").ljust(x)
+                                   for (_, k), x in zip(COLS, LIVE_W)).rstrip(), flush=True)
+    except KeyboardInterrupt:
+        pass
+    if not a.json and seen:
+        rows = sorted(seen.values(), key=lambda r: (r["iface"], r.get("name") or "", r["proto"]))
+        print(f"\n{len(rows)} neighbor entries:\n" + table(rows, a.wide))
+
+
+if __name__ == "__main__":
+    main()

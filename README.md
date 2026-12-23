@@ -52,6 +52,7 @@ backports kernel, capture tools and non-root capture.
 | `etc/sysctl.d/90-tzsp-mirror.conf` | `/etc/sysctl.d/` | `net.core.rmem_max` so the 32 MB capture buffer is honoured |
 | `etc/sysctl.d/90-capture-on-bridge-routing.conf` | `/etc/sysctl.d/` | `ignore_routes_with_linkdown`: an unplugged `wan1` stops attracting traffic, so routing (and TZSP) falls back to `br0` |
 | `sbin/mndp-announce` | `/usr/local/sbin/` | MNDP announcer (IPv4 broadcast + IPv6 `ff02::1`) |
+| `sbin/l2-neighbors` | `/usr/local/sbin/` | Neighbor listener: MNDP, LLDP and CDP in one table, with IPv4 and IPv6 |
 | `systemd/mndp-announce.service` | `/etc/systemd/system/` | Runs the announcer on `wan1 br0` |
 | `etc/default/lldpd`, `etc/lldpd.d/local.conf` | `/etc/default/`, `/etc/lldpd.d/` | LLDP + CDP on `wan1`, `lan1`, `lan2`, all management addresses |
 
@@ -73,7 +74,7 @@ sudo netplan generate
 sudo systemctl restart systemd-networkd     # bridge settings apply at creation
 
 # mirror
-sudo install -m 755 sbin/tzsp-mirror sbin/mndp-announce /usr/local/sbin/
+sudo install -m 755 sbin/tzsp-mirror sbin/mndp-announce sbin/l2-neighbors /usr/local/sbin/
 sudo install -m 644 systemd/*.service /etc/systemd/system/
 sudo install -m 644 etc/default/tzsp-mirror etc/default/lldpd /etc/default/
 sudo install -m 644 etc/sysctl.d/90-tzsp-mirror.conf \
@@ -338,3 +339,29 @@ to connect to.
   address is used when there is no lease (on `wan1`: the emergency address
   `192.168.0.196`). So on the tapped network Winbox shows the address handed
   out there, and on the management LAN the `wan1` address.
+
+## l2-neighbors
+
+Lists the devices that announce themselves with MNDP, LLDP or CDP, in one
+table: protocol, receiving interface, MAC, IPv4, IPv6, name, the far
+device's port, and its platform/version. Like mactelnet's `mndp`, which shows
+MNDP only and no IPv6 address.
+
+```sh
+sudo l2-neighbors                      # all physical NICs, until Ctrl+C
+sudo l2-neighbors -i lan2 -t 65        # one port, stop after 65 s
+sudo l2-neighbors --proto lldp,cdp -q  # final table only
+sudo l2-neighbors --json               # one JSON object per new/changed neighbor
+```
+
+- New or changed neighbors are printed as they are heard, and a sorted table
+  is printed at the end. MNDP, LLDP and CDP are each sent every 30-60 s, so
+  `-t 65` catches everyone.
+- It listens on physical NICs by default (so on a bridge: `lan1`/`lan2`,
+  not `br0`) and reports the port each frame came in on. VLAN-tagged frames
+  show as `lan2.50`.
+- On a transparent bridge every device on the segment is heard, not only the
+  cabled neighbor, so the far switch and other inline taps appear as well
+  (the same applies to lldpd with `-H 0`).
+- Needs root (raw socket). Uses tcpdump, if installed, to compile a kernel
+  filter so that only discovery frames reach Python.

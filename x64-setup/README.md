@@ -86,10 +86,12 @@ systemctl status mndp-announce lldpd --no-pager
 
 ## Finding a box
 
-- `mndp` (mactelnet-client) or Winbox: lists the DHCP IPv4 address and MAC.
+- `sudo l2-neighbors` on another box (installed by this script): MNDP, LLDP
+  and CDP neighbors in one table, with IPv4 and IPv6 addresses.
+- `mndp` (mactelnet-client) or Winbox: lists the DHCP IPv4 address and MAC
+  (`mndp` does not show the IPv6 TLV).
 - IPv6 link-local from the MAC (EUI-64): flip bit `02` of the first byte and
   insert `ff:fe`, e.g. `1c:83:41:29:6f:41` -> `fe80::1e83:41ff:fe29:6f41`.
-  `mndp` does not show the IPv6 TLV; `tshark -i <iface> -f 'udp port 5678' -O mndp -V` does.
 - LLDP/CDP neighbor table on the switch, the emergency address, or the console.
 
 ## TZSP mirror (off by default)

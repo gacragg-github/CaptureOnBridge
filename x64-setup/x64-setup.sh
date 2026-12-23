@@ -460,7 +460,7 @@ chmod 755 /usr/local/sbin/net-revert-ifupdown
 #----------------------------------------------------------------------------
 log "10/12 MNDP (on), TZSP mirror (installed, off), lldpd"
 #----------------------------------------------------------------------------
-install -m 755 "$COB/sbin/mndp-announce" "$COB/sbin/tzsp-mirror" /usr/local/sbin/
+install -m 755 "$COB/sbin/mndp-announce" "$COB/sbin/tzsp-mirror" "$COB/sbin/l2-neighbors" /usr/local/sbin/
 install -m 644 "$COB/systemd/mndp-announce.service" "$COB/systemd/tzsp-mirror.service" /etc/systemd/system/
 # No management port on this box: announce on br0 only (reaches both ports)
 install -d /etc/systemd/system/mndp-announce.service.d
