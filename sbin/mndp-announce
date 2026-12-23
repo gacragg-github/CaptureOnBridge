@@ -87,12 +87,17 @@ def packet(ifn, seq):
     return struct.pack(">BBH", 0, 0, seq & 0xffff) + body
 
 def send4(ifn, pkt):
+    # Send from the address advertised in the IPv4 TLV: listeners such as
+    # mactelnet's "mndp" show the packet's source IP, which would otherwise be
+    # the interface's first address (e.g. a static emergency address).
+    ip = ipv4(ifn)
+    src = socket.inet_ntoa(ip) if ip else ""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         s.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, ifn.encode())
-        s.bind(("", PORT))
+        s.bind((src, PORT))
         s.sendto(pkt, ("255.255.255.255", PORT))
     finally:
         s.close()
