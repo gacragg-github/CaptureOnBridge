@@ -41,7 +41,8 @@ and CDP on all ports, advertising every management address.
 | `network/05-br0.network.d/10-no-ipv4.conf.disabled` | `/etc/systemd/network/05-br0.network.d/` | Optional drop-in: no IPv4 (DHCP off) on `br0` (inactive until renamed to `.conf`) |
 | `network/05-wan1.network` | `/etc/systemd/network/` | Management port: DHCP (metric 100) + fixed **emergency address `192.168.0.196/24`**, kept even without link |
 | `sbin/tzsp-mirror` | `/usr/local/sbin/` | TZSP mirror (Python 3, stdlib only) |
-| `systemd/tzsp-mirror.service` | `/etc/systemd/system/` | Runs the mirror; disables GRO/TSO/VLAN offload on the ports while running |
+| `systemd/capture-offloads.service` | `/etc/systemd/system/` | At boot, turns GRO/GSO/TSO/VLAN offload off on `lan1`/`lan2` so every capture (tcpdump or the mirror) sees one packet per wire frame, VLAN tags in-band |
+| `systemd/tzsp-mirror.service` | `/etc/systemd/system/` | Runs the mirror (also turns the offloads off on start, and leaves them off when it stops) |
 | `etc/default/tzsp-mirror` | `/etc/default/` | Collector IP, capture interfaces, egress interface |
 | `etc/sysctl.d/90-tzsp-mirror.conf` | `/etc/sysctl.d/` | `net.core.rmem_max` so the 32 MB capture buffer is honoured |
 | `etc/sysctl.d/90-capture-on-bridge-routing.conf` | `/etc/sysctl.d/` | `ignore_routes_with_linkdown`: an unplugged `wan1` stops attracting traffic, so routing (and TZSP) falls back to `br0` |
@@ -76,7 +77,7 @@ sudo install -m 644 etc/lldpd.d/local.conf /etc/lldpd.d/
 sudoedit /etc/default/tzsp-mirror           # set TZSP_COLLECTOR
 sudo sysctl --system
 sudo systemctl daemon-reload
-sudo systemctl enable --now mndp-announce
+sudo systemctl enable --now capture-offloads mndp-announce
 sudo systemctl restart lldpd
 sudo systemctl start tzsp-mirror            # or enable --now to run at boot
 ```
@@ -205,7 +206,8 @@ journalctl -u tzsp-mirror -n 1     # "... filter: not tcp port 22"
 - An invalid expression stops the service with tcpdump's error message in the
   journal.
 - Filters see frames exactly as received on the port, with VLAN tags in the
-  frame (the service turns VLAN offload off), so `vlan` filters work.
+  frame (VLAN offload is off, see `capture-offloads.service`), so `vlan`
+  filters work.
 - The stats line counts only frames that passed the filter (`kernel_rx`).
 
 ### TZSP tags added to every frame

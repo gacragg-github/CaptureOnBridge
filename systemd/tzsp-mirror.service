@@ -1,17 +1,16 @@
 [Unit]
 Description=TZSP mirror of lan1<->lan2 bridge traffic
-After=network-online.target
-Wants=network-online.target
+After=network-online.target capture-offloads.service
+Wants=network-online.target capture-offloads.service
 
 [Service]
 EnvironmentFile=/etc/default/tzsp-mirror
-# Show frames as on the wire: no GRO super-frames, keep VLAN tags in-band
+# Frames as on the wire: capture-offloads.service keeps GRO/TSO/VLAN offload
+# off permanently; repeated here in case it was not installed. Offloads are
+# deliberately NOT turned back on when the mirror stops (tcpdump needs them off too).
 ExecStartPre=-+/usr/sbin/ethtool -K lan1 gro off gso off tso off rxvlan off txvlan off
 ExecStartPre=-+/usr/sbin/ethtool -K lan2 gro off gso off tso off rxvlan off txvlan off
 ExecStart=/usr/local/sbin/tzsp-mirror --stats 3600 --via=${TZSP_VIA} --filter=${TZSP_FILTER} ${TZSP_COLLECTOR} $TZSP_IFACES
-# Restore offloads when the mirror stops
-ExecStopPost=-+/usr/sbin/ethtool -K lan1 gro on gso on tso on rxvlan on txvlan on
-ExecStopPost=-+/usr/sbin/ethtool -K lan2 gro on gso on tso on rxvlan on txvlan on
 DynamicUser=yes
 AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW

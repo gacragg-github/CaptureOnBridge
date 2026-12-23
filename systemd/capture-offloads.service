@@ -1,0 +1,17 @@
+[Unit]
+Description=Capture fidelity: NIC offloads off on bridge ports lan1/lan2
+# Frames as on the wire for any capture on the box (tcpdump, tzsp-mirror):
+# no GRO super-frames, VLAN tags kept in-band. Without this, a tcpdump on a
+# bridge port at 1 Gb/s records ~25x fewer, merged packets.
+After=sys-subsystem-net-devices-lan1.device sys-subsystem-net-devices-lan2.device
+Wants=sys-subsystem-net-devices-lan1.device sys-subsystem-net-devices-lan2.device
+Before=tzsp-mirror.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/ethtool -K lan1 gro off gso off tso off rxvlan off txvlan off
+ExecStart=-/usr/sbin/ethtool -K lan2 gro off gso off tso off rxvlan off txvlan off
+
+[Install]
+WantedBy=multi-user.target
