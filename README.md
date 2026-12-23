@@ -31,6 +31,11 @@ Also included: a MikroTik **MNDP announcer** (so the box shows up in Winbox
 neighbors with its IPv4/IPv6 addresses) and an **lldpd** config that sends LLDP
 and CDP on all ports, advertising every management address.
 
+**x86-64 PCs with two NICs:** [`x64-setup/`](x64-setup/) has a one-shot
+provisioning script for Debian 13 that builds the same tap without a separate
+management port (both NICs bridged, management addresses on `br0`), plus the
+backports kernel, capture tools and non-root capture.
+
 ## Contents
 
 | Path | Installs to | Purpose |
